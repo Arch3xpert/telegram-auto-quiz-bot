@@ -160,6 +160,15 @@ def db():
             chat_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
             active INTEGER DEFAULT 1, joined_at TEXT, updated_at TEXT)"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS topic_prefs(
+            chat_id INTEGER PRIMARY KEY, category TEXT, value TEXT,
+            times TEXT, updated_at TEXT)"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS personal_sent(
+            chat_id INTEGER, quiz_id TEXT, PRIMARY KEY(chat_id, quiz_id))"""
+    )
     cols = [r[1] for r in conn.execute("PRAGMA table_info(groups)")]
     if "welcomed" not in cols:
         conn.execute("ALTER TABLE groups ADD COLUMN welcomed INTEGER DEFAULT 0")
@@ -351,6 +360,203 @@ def maybe_send_scheduled(tg, conn, now=None):
 
 
 
+
+# ---------------------------------------------------------------------------
+# Options / setup menu: auto quiz on a topic, a subject or an exam, set the
+# time, or add a quiz manually. /options kholo aur button dabao.
+# ---------------------------------------------------------------------------
+PENDING_MANUAL_PATH = BASE / "pending_manual.json"
+
+TOPIC_OPTIONS = ["Samvidhan", "Jharkhand GK", "Bharat GK", "Itihaas", "Bhugol"]
+SUBJECT_OPTIONS = ["Maths", "Reasoning", "Science", "English", "Hindi", "Computer"]
+EXAM_OPTIONS = ["JTET", "SSC GD", "Railway", "Banking", "UPSC", "JAC Board"]
+
+TIME_PRESETS = {
+    "1": ("Roz 1 baar — subah 7 baje", [[7, 0]]),
+    "2": ("Roz 2 baar — 7 AM aur 7 PM", [[7, 0], [19, 0]]),
+    "4": ("Roz 4 baar — 6 AM, 11 AM, 3 PM, 7:30 PM",
+          [[6, 0], [11, 0], [15, 0], [19, 30]]),
+    "off": ("Auto quiz band karo", []),
+}
+
+# Quiz bank mein topic dhundhne ke shabd (subject + question mein match hota hai)
+TOPIC_KEYWORDS = {
+    "Samvidhan": ("samvidhan", "anuchhed", "article", "constitution", "anusuchi"),
+    "Jharkhand GK": ("jharkhand",),
+    "Bharat GK": ("bharat", "india"),
+    "Itihaas": ("itihaas", "itihas", "history"),
+    "Bhugol": ("bhugol", "geography", "nadi", "parvat"),
+    "Maths": ("maths", "ganit", "pratishat", "percentage"),
+    "Reasoning": ("reasoning", "tark"),
+    "Science": ("science", "vigyaan", "vigyan"),
+    "English": ("english", "grammar"),
+    "Hindi": ("hindi", "vyakaran"),
+    "Computer": ("computer", "internet", "software"),
+    "JTET": ("jtet", "jharkhand"),
+    "SSC GD": ("ssc",),
+    "Railway": ("railway", "rrb"),
+    "Banking": ("banking", "bank", "rbi"),
+    "UPSC": ("upsc", "samvidhan", "bharat"),
+    "JAC Board": ("jac", "jharkhand"),
+}
+
+OPTIONS_TEXT = (
+    "⚙️ Options — apna auto quiz set karo\n\n"
+    "🎯 Kisi topic par auto quiz chahiye?\n"
+    "📖 Kisi subject par?\n"
+    "🏆 Kisi exam ki taiyaari ke liye?\n"
+    "🕐 Quiz kis time aaye, ye bhi set karo.\n"
+    "✍️ Ya apna quiz khud manual daalo.\n\n"
+    "Neeche button dabakar chuno 👇"
+)
+OPTIONS_BUTTONS = [
+    [{"text": "🎯 Topic par Auto Quiz", "callback_data": "opt:topic"}],
+    [{"text": "📖 Subject par Auto Quiz", "callback_data": "opt:subject"}],
+    [{"text": "🏆 Exam par Auto Quiz", "callback_data": "opt:exam"}],
+    [{"text": "🕐 Time Set Karo — kab kab quiz aaye", "callback_data": "opt:time"}],
+    [{"text": "✍️ Manual Quiz Daalo", "callback_data": "opt:manual"}],
+    [{"text": "📚 Abhi Ek Quiz Do", "callback_data": "opt:now"}],
+]
+
+MANUAL_FORMAT = (
+    "✍️ Apna quiz is format mein bhejo (sab ek hi message mein, | se alag karke):\n\n"
+    "Sawaal | Option A | Option B | Option C | Option D | Sahi option number (1-4) | Jawab ki detail\n\n"
+    "Example:\n"
+    "Jharkhand ki rajdhani kahan hai? | Ranchi | Dhanbad | Jamshedpur | Bokaro | 1 | "
+    "Sahi jawab: A. Ranchi Jharkhand ki rajdhani hai."
+)
+
+
+def category_buttons(category, options):
+    rows, row = [], []
+    for value in options:
+        row.append({"text": value, "callback_data": f"quizcat:{category}:{value}"})
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "⬅️ Wapas Options", "callback_data": "opt:menu"}])
+    return rows
+
+
+def save_pref(conn, chat_id, category=None, value=None, times=None):
+    now = datetime.now(IST).isoformat()
+    conn.execute(
+        "INSERT INTO topic_prefs(chat_id,category,value,times,updated_at) "
+        "VALUES(?,?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET "
+        "category=COALESCE(excluded.category, topic_prefs.category), "
+        "value=COALESCE(excluded.value, topic_prefs.value), "
+        "times=COALESCE(excluded.times, topic_prefs.times), "
+        "updated_at=excluded.updated_at",
+        (chat_id, category, value,
+         json.dumps(times) if times is not None else None, now))
+    conn.commit()
+
+
+def get_pref(conn, chat_id):
+    row = conn.execute(
+        "SELECT category,value,times FROM topic_prefs WHERE chat_id=?",
+        (chat_id,)).fetchone()
+    if not row:
+        return None
+    return {"category": row[0], "value": row[1],
+            "times": json.loads(row[2]) if row[2] else []}
+
+
+def quiz_matches(quiz, value):
+    words = TOPIC_KEYWORDS.get(value, (value.lower(),))
+    haystack = (quiz.get("subject", "") + " " + quiz.get("question", "")).lower()
+    return any(w in haystack for w in words)
+
+
+def pick_quiz(conn, chat_id, value=None):
+    """Ek quiz chuno jo is user ko pehle nahi gaya; value diya hai to usi
+    topic/subject/exam ka. Kuch na mile to None."""
+    sent = {r[0] for r in conn.execute(
+        "SELECT quiz_id FROM personal_sent WHERE chat_id=?", (chat_id,))}
+    quizzes = load_quizzes()
+    if value:
+        quizzes = [q for q in quizzes if quiz_matches(q, value)]
+    for quiz in quizzes:
+        if quiz["id"] not in sent:
+            return quiz
+    return quizzes[0] if quizzes else None
+
+
+def send_personal_quiz(tg, conn, chat_id, value=None):
+    quiz = pick_quiz(conn, chat_id, value)
+    if quiz is None:
+        return False
+    result = tg.send_quiz(chat_id, quiz)
+    if result.get("ok"):
+        conn.execute("INSERT OR IGNORE INTO personal_sent VALUES(?,?)",
+                     (chat_id, quiz["id"]))
+        conn.commit()
+        return True
+    return False
+
+
+def load_pending_manual():
+    try:
+        return json.loads(PENDING_MANUAL_PATH.read_text())
+    except Exception:
+        return {}
+
+
+def save_pending_manual(pending):
+    PENDING_MANUAL_PATH.write_text(json.dumps(pending, ensure_ascii=False))
+
+
+def add_manual_quiz(text, subject="Manual"):
+    """'Sawaal | A | B | C | D | 1 | detail' format parse karke quiz bank
+    mein jodo. Galat format par (None, wajah) wapas karo."""
+    parts = [p.strip() for p in text.split("|")]
+    if len(parts) < 6:
+        return None, "Format pura nahi hai. Sawaal, 4 option aur sahi number — sab | se alag karke bhejo."
+    question, options = parts[0], parts[1:5]
+    if not question or not all(options):
+        return None, "Sawaal aur chaaro option bharna zaroori hai."
+    if len(question) > 300:
+        return None, "Sawaal 300 character se bada hai, chhota karo."
+    if any(len(o) > 100 for o in options):
+        return None, "Koi option 100 character se bada hai, chhota karo."
+    try:
+        correct = int(parts[5]) - 1
+        assert 0 <= correct <= 3
+    except Exception:
+        return None, "Sahi option ka number 1 se 4 ke beech likho."
+    explanation = parts[6][:200] if len(parts) > 6 else ""
+    quiz = {
+        "id": "manual-" + datetime.now(IST).strftime("%Y%m%d%H%M%S"),
+        "subject": subject, "difficulty": "manual",
+        "question": question, "options": options,
+        "correct_option_id": correct, "explanation": explanation,
+    }
+    with QUIZ_BANK.open("a") as fh:
+        fh.write(json.dumps(quiz, ensure_ascii=False) + "\n")
+    return quiz, ""
+
+
+def maybe_send_personal(tg, conn, now=None):
+    """Jis user ne time set kiya hai, use uske topic ka quiz usi time par
+    private chat mein bhejo (roz, ek time par ek baar)."""
+    now = now or datetime.now(IST)
+    for chat_id, value, times_json in conn.execute(
+            "SELECT chat_id,value,times FROM topic_prefs"):
+        if not times_json:
+            continue
+        for hour, minute in json.loads(times_json):
+            if (now.hour, now.minute) != (hour, minute):
+                continue
+            key = f"personal:{chat_id}:{now.date().isoformat()}:{hour:02d}:{minute:02d}"
+            if conn.execute("SELECT 1 FROM kv WHERE key=?", (key,)).fetchone():
+                continue
+            conn.execute("INSERT OR IGNORE INTO kv VALUES(?,?)", (key, "1"))
+            conn.commit()
+            send_personal_quiz(tg, conn, chat_id, value)
+
+
 def queue_important(chat, message):
     sender = message.get("from", {})
     record = {
@@ -449,6 +655,44 @@ def handle_message(tg, conn, message, config, bot_username):
         if text.startswith("/fork"):
             tg.send_message(chat["id"], FORK_TEXT, buttons=FORK_BUTTONS)
             return
+        if text.startswith(("/options", "/menu", "/setup")):
+            tg.send_message(chat["id"], OPTIONS_TEXT, buttons=OPTIONS_BUTTONS)
+            return
+        # Manual quiz: owner ne format bheja hai to quiz bank mein jodo.
+        pending_manual = load_pending_manual()
+        if str(chat["id"]) in pending_manual and text and not text.startswith("/"):
+            if sender_id != config.get("owner_telegram_id"):
+                pending_manual.pop(str(chat["id"]), None)
+                save_pending_manual(pending_manual)
+                tg.send_message(chat["id"],
+                                "Manual quiz sirf bot owner daal sakta hai. "
+                                "Apna sawaal bhej do, sir tak pahuncha dunga. 🙏")
+                queue_important({**chat, "title": "Manual quiz suggestion"}, message)
+                return
+            pref = get_pref(conn, chat["id"]) or {}
+            quiz, error = add_manual_quiz(text, pref.get("value") or "Manual")
+            if quiz is None:
+                tg.send_message(chat["id"], "❌ " + error + "\n\n" + MANUAL_FORMAT)
+                return
+            pending_manual.pop(str(chat["id"]), None)
+            save_pending_manual(pending_manual)
+            tg.send_message(chat["id"],
+                            "✅ Quiz jud gaya! Ab ye auto quiz mein aayega.\n\n"
+                            "Preview ke liye wahi quiz tumhe bhej raha hoon 👇")
+            send_personal_quiz(tg, conn, chat["id"], quiz["subject"])
+            return
+        if text.startswith("/addquiz"):
+            body = text[len("/addquiz"):].strip()
+            if body:
+                pending_manual[str(chat["id"])] = True
+                save_pending_manual(pending_manual)
+                # body ko hi quiz maan kar upar wala flow chalao
+                message = {**message, "text": body}
+                return handle_message(tg, conn, message, config, bot_username)
+            pending_manual[str(chat["id"])] = True
+            save_pending_manual(pending_manual)
+            tg.send_message(chat["id"], MANUAL_FORMAT)
+            return
         lower_private = text.lower()
         if lower_private.startswith("/morequiz") or any(
                 w in lower_private for w in
@@ -498,6 +742,8 @@ def handle_message(tg, conn, message, config, bot_username):
                 "Thanks\n"
                 "SBExam Classes",
                 buttons=[
+                    [{"text": "⚙️ Options — Auto Quiz Set Karo",
+                      "callback_data": "opt:menu"}],
                     [{"text": "📚 Kaun sa course chahiye? 👇",
                       "callback_data": "course_menu"}],
                     [{"text": "Sahayak Acharya", "callback_data": "course:Sahayak Acharya"},
@@ -527,6 +773,13 @@ def handle_message(tg, conn, message, config, bot_username):
     if command == "/morequiz":
         queue_important(chat, message)
         tg.send_message(chat["id"], "Demand note kar li hai, sir ko bata diya hai. 📚",
+                        message.get("message_id"))
+        return
+    if command in ("/options", "/menu", "/setup"):
+        tg.send_message(chat["id"],
+                        "⚙️ Auto quiz options set karne ke liye bot ko private "
+                        "message mein /options bhejo — topic, subject, exam, "
+                        "time, sab wahi set hoga. 👉 " + BOT_LINK,
                         message.get("message_id"))
         return
     if command == "/fork":
@@ -602,10 +855,84 @@ def handle_my_chat_member(tg, conn, update):
         register_group(conn, chat, active=False)
 
 
-def handle_callback(tg, query):
+def handle_callback(tg, conn, query, config):
     data = query.get("data", "")
     chat = query.get("message", {}).get("chat", {})
     tg.call("answerCallbackQuery", {"callback_query_id": query["id"]})
+    chat_id = chat.get("id")
+    if data == "opt:menu" and chat_id:
+        tg.send_message(chat_id, OPTIONS_TEXT, buttons=OPTIONS_BUTTONS)
+        return
+    if data in ("opt:topic", "opt:subject", "opt:exam") and chat_id:
+        category = data.split(":", 1)[1]
+        options = {"topic": TOPIC_OPTIONS, "subject": SUBJECT_OPTIONS,
+                   "exam": EXAM_OPTIONS}[category]
+        label = {"topic": "🎯 Kis topic par auto quiz chahiye?",
+                 "subject": "📖 Kis subject par auto quiz chahiye?",
+                 "exam": "🏆 Kis exam ki taiyaari ke liye quiz chahiye?"}[category]
+        tg.send_message(chat_id, label + "\n\nEk chuno, usi par quiz aana shuru ho jayega 👇",
+                        buttons=category_buttons(category, options))
+        return
+    if data.startswith("quizcat:") and chat_id:
+        _, category, value = data.split(":", 2)
+        save_pref(conn, chat_id, category=category, value=value)
+        pref = get_pref(conn, chat_id) or {}
+        times = pref.get("times") or []
+        if send_personal_quiz(tg, conn, chat_id, value):
+            note = ("✅ Set ho gaya! Ab tumhe " + value + " par auto quiz milega. "
+                    "Pehla quiz upar bhej diya hai 👆")
+        else:
+            queue_important(
+                {**chat, "title": "Auto quiz demand"},
+                {"message_id": query.get("message", {}).get("message_id"),
+                 "from": query.get("from", {}),
+                 "text": f"Auto quiz chahiye: {category} = {value}"})
+            note = ("✅ " + value + " set ho gaya! Is topic ke quiz taiyaar hote hi "
+                    "tumhe aana shuru ho jayenge. Demand sir tak pahuncha di hai. 📚")
+        if not times:
+            note += "\n\n🕐 Quiz kis time aaye? /options mein 'Time Set Karo' se time bhi set kar lo."
+        tg.send_message(chat_id, note, buttons=OPTIONS_BUTTONS)
+        return
+    if data == "opt:time" and chat_id:
+        rows = [[{"text": label, "callback_data": f"opttime:{key}"}]
+                for key, (label, _times) in TIME_PRESETS.items()]
+        rows.append([{"text": "⬅️ Wapas Options", "callback_data": "opt:menu"}])
+        tg.send_message(chat_id, "🕐 Quiz kab kab aaye?\n\nEk time set chuno, roz usi time par tumhare topic ka quiz private chat mein aa jayega 👇",
+                        buttons=rows)
+        return
+    if data.startswith("opttime:") and chat_id:
+        label, times = TIME_PRESETS[data.split(":", 1)[1]]
+        save_pref(conn, chat_id, times=times)
+        pref = get_pref(conn, chat_id) or {}
+        value = pref.get("value")
+        if times:
+            note = "✅ Time set ho gaya: " + label + "."
+            note += (" Tumhe " + value + " par quiz milega." if value else
+                     " Ab /options se topic/subject/exam bhi chun lo.")
+        else:
+            note = "🔕 Auto quiz band kar diya. Kabhi bhi /options se wapas chalu kar sakte ho."
+        tg.send_message(chat_id, note, buttons=OPTIONS_BUTTONS)
+        return
+    if data == "opt:manual" and chat_id:
+        if query.get("from", {}).get("id") != config.get("owner_telegram_id"):
+            tg.send_message(chat_id,
+                            "✍️ Manual quiz sirf bot owner daal sakta hai.\n"
+                            "Tum apna sawaal yahin likhkar bhej do, sir tak "
+                            "pahuncha dunga — pasand aaya to quiz bank mein jud jayega. 🙏")
+            return
+        pending_manual = load_pending_manual()
+        pending_manual[str(chat_id)] = True
+        save_pending_manual(pending_manual)
+        tg.send_message(chat_id, MANUAL_FORMAT)
+        return
+    if data == "opt:now" and chat_id:
+        pref = get_pref(conn, chat_id) or {}
+        if not send_personal_quiz(tg, conn, chat_id, pref.get("value")):
+            tg.send_message(chat_id,
+                            "Abhi is topic ka quiz taiyaar nahi hai. "
+                            "/options se dusra topic chun lo, ya demand note kar li hai. 📚",
+                            buttons=OPTIONS_BUTTONS)
+        return
     if data.startswith("course:") and chat.get("id"):
         course = data.split(":", 1)[1]
         fake_message = {
@@ -667,6 +994,7 @@ def main():
     while True:
         try:
             maybe_send_scheduled(tg, conn)
+            maybe_send_personal(tg, conn)
             result = tg.call("getUpdates", {
                 "offset": offset, "timeout": 25,
                 "allowed_updates": ["message", "my_chat_member", "callback_query"],
@@ -675,7 +1003,7 @@ def main():
                 for update in result["result"]:
                     offset = update["update_id"] + 1
                     if "callback_query" in update:
-                        handle_callback(tg, update["callback_query"])
+                        handle_callback(tg, conn, update["callback_query"], config)
                     elif "message" in update:
                         handle_message(tg, conn, update["message"], config, bot_username)
                     elif "my_chat_member" in update:
