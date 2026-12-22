@@ -303,11 +303,14 @@ def load_quizzes():
     return out
 
 
-def next_quiz(conn):
+def next_quiz(conn, value=None):
     used = {r[0] for r in conn.execute("SELECT quiz_id FROM sent_slots")}
     for quiz in load_quizzes():
-        if quiz["id"] not in used:
-            return quiz
+        if quiz["id"] in used:
+            continue
+        if value and not quiz_matches(quiz, value):
+            continue
+        return quiz
     return None
 
 
@@ -335,7 +338,7 @@ def broadcast_quiz(tg, conn, quiz):
 
 def maybe_send_scheduled(tg, conn, now=None):
     now = now or datetime.now(IST)
-    for hour, minute in SLOTS:
+    for hour, minute in owner_slots(conn):
         if (now.hour, now.minute) >= (hour, minute):
             slot_key = f"{now.date().isoformat()} {hour:02d}:{minute:02d}"
             done = conn.execute("SELECT 1 FROM sent_slots WHERE slot_key=?",
@@ -344,7 +347,7 @@ def maybe_send_scheduled(tg, conn, now=None):
             # stale quizzes hours late.
             late = (now.hour * 60 + now.minute) - (hour * 60 + minute)
             if not done and late <= 30:
-                quiz = next_quiz(conn)
+                quiz = next_quiz(conn, owner_topic(conn))
                 if quiz is None:
                     print(f"[{slot_key}] quiz bank empty, skipped", flush=True)
                     conn.execute("INSERT OR IGNORE INTO sent_slots VALUES(?,?,?)",
@@ -436,6 +439,8 @@ def category_buttons(category, options):
             row = []
     if row:
         rows.append(row)
+    rows.append([{"text": "✏️ Apna Khud Likho",
+                  "callback_data": f"custom:{category}"}])
     rows.append([{"text": "⬅️ Wapas Options", "callback_data": "opt:menu"}])
     return rows
 
@@ -557,6 +562,91 @@ def maybe_send_personal(tg, conn, now=None):
             send_personal_quiz(tg, conn, chat_id, value)
 
 
+
+# ---------------------------------------------------------------------------
+# Khud set karo: user apna topic/subject/exam aur apna time khud likh sakta
+# hai, owner apne bot ka exam aur broadcast time khud set kar sakta hai.
+# Jo set hoga, bot use automate kar dega.
+# ---------------------------------------------------------------------------
+PENDING_CUSTOM_PATH = BASE / "pending_custom.json"
+
+
+def load_pending_custom():
+    try:
+        return json.loads(PENDING_CUSTOM_PATH.read_text())
+    except Exception:
+        return {}
+
+
+def save_pending_custom(pending):
+    PENDING_CUSTOM_PATH.write_text(json.dumps(pending, ensure_ascii=False))
+
+
+def parse_times(text):
+    """'7:30 AM, 9 PM' / '06:00 19:30' jaise time parse karo.
+    Galat format par None."""
+    import re
+    found = re.findall(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", text.lower())
+    times = []
+    for hour_s, minute_s, suffix in found:
+        hour, minute = int(hour_s), int(minute_s or 0)
+        if suffix == "pm" and hour < 12:
+            hour += 12
+        elif suffix == "am" and hour == 12:
+            hour = 0
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        if [hour, minute] not in times:
+            times.append([hour, minute])
+    return times or None
+
+
+def times_text(times):
+    out = []
+    for hour, minute in times:
+        suffix = "AM" if hour < 12 else "PM"
+        out.append(f"{hour % 12 or 12}:{minute:02d} {suffix}")
+    return ", ".join(out) + " IST"
+
+
+def kv_get(conn, key):
+    row = conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def kv_set(conn, key, value):
+    conn.execute("INSERT OR REPLACE INTO kv VALUES(?,?)", (key, value))
+    conn.commit()
+
+
+def owner_slots(conn):
+    raw = kv_get(conn, "owner_slots")
+    if raw:
+        return [tuple(t) for t in json.loads(raw)]
+    return SLOTS
+
+
+def owner_topic(conn):
+    return kv_get(conn, "owner_topic") or None
+
+
+SETUP_TEXT = (
+    "🛠️ Bot Setup — sab kuch khud set karo, automation mera kaam hai\n\n"
+    "🏆 Exam / Topic set karo — group/channel mein usi par quiz jayega\n"
+    "🕐 Broadcast time set karo — quiz kab kab jaye\n"
+    "✍️ Manual quiz daalo — apna sawaal khud jodo\n"
+    "📚 Abhi quiz bhejo — sab groups/channels mein turant\n\n"
+    "Jo set karoge, bot use roz auto chala dega. 👇"
+)
+SETUP_BUTTONS = [
+    [{"text": "🏆 Exam / Topic Khud Set Karo", "callback_data": "setup:topic"}],
+    [{"text": "🕐 Broadcast Time Khud Set Karo", "callback_data": "setup:time"}],
+    [{"text": "✍️ Manual Quiz Daalo", "callback_data": "opt:manual"}],
+    [{"text": "📚 Abhi Sab Jagah Quiz Bhejo", "callback_data": "setup:now"}],
+    [{"text": "⚙️ User Options Dekho", "callback_data": "opt:menu"}],
+]
+
+
 def queue_important(chat, message):
     sender = message.get("from", {})
     record = {
@@ -655,9 +745,84 @@ def handle_message(tg, conn, message, config, bot_username):
         if text.startswith("/fork"):
             tg.send_message(chat["id"], FORK_TEXT, buttons=FORK_BUTTONS)
             return
-        if text.startswith(("/options", "/menu", "/setup")):
+        if text.startswith("/setup"):
+            if sender_id == config.get("owner_telegram_id"):
+                topic = owner_topic(conn) or "set nahi hai (sab quiz jayenge)"
+                slots = owner_slots(conn)
+                tg.send_message(
+                    chat["id"],
+                    SETUP_TEXT + f"\n\nAbhi set hai:\n🏆 Exam/Topic: {topic}\n"
+                    f"🕐 Time: {times_text([list(t) for t in slots]) if slots else 'band hai'}",
+                    buttons=SETUP_BUTTONS)
+            else:
+                tg.send_message(chat["id"], OPTIONS_TEXT, buttons=OPTIONS_BUTTONS)
+            return
+        if text.startswith(("/options", "/menu")):
             tg.send_message(chat["id"], OPTIONS_TEXT, buttons=OPTIONS_BUTTONS)
             return
+        # Khud likha hua topic/exam/time (pending custom setup)
+        pending_custom = load_pending_custom()
+        custom_kind = pending_custom.get(str(chat["id"]))
+        if custom_kind and text and not text.startswith("/"):
+            pending_custom.pop(str(chat["id"]), None)
+            save_pending_custom(pending_custom)
+            if custom_kind == "time":
+                times = parse_times(text)
+                if not times:
+                    tg.send_message(chat["id"],
+                                    "❌ Time samajh nahi aaya. Aise likho: "
+                                    "7:30 AM, 9 PM\n/options se dobara try karo.")
+                    return
+                save_pref(conn, chat["id"], times=times)
+                pref = get_pref(conn, chat["id"]) or {}
+                tg.send_message(
+                    chat["id"],
+                    f"✅ Time set ho gaya: {times_text(times)}.\n"
+                    + (f"Roz usi time par {pref['value']} ka quiz auto aa jayega. 🤖"
+                       if pref.get("value") else
+                       "Ab /options se apna topic/exam bhi chun lo, phir sab auto chalega. 🤖"),
+                    buttons=OPTIONS_BUTTONS)
+                return
+            if custom_kind in ("topic", "subject", "exam"):
+                value = text.strip()[:60]
+                save_pref(conn, chat["id"], category=custom_kind, value=value)
+                if send_personal_quiz(tg, conn, chat["id"], value):
+                    note = f"✅ Set ho gaya! Ab tumhe {value} par auto quiz milega. Pehla quiz upar hai 👆"
+                else:
+                    queue_important(
+                        {**chat, "title": "Auto quiz demand (custom)"},
+                        {**message, "text": f"Auto quiz chahiye: {custom_kind} = {value}"})
+                    note = (f"✅ {value} set ho gaya! Is par quiz taiyaar hote hi "
+                            "tumhe auto aana shuru ho jayega. Demand note kar li hai. 📚")
+                tg.send_message(chat["id"], note, buttons=OPTIONS_BUTTONS)
+                return
+            if custom_kind == "owner_topic":
+                if sender_id != config.get("owner_telegram_id"):
+                    return
+                value = text.strip()[:60]
+                kv_set(conn, "owner_topic", value)
+                tg.send_message(
+                    chat["id"],
+                    f"✅ Exam/Topic set ho gaya: {value}.\n"
+                    "Ab group/channel mein roz auto quiz isi par jayega. 🤖\n"
+                    "Time badalna ho to /setup mein time set karo.",
+                    buttons=SETUP_BUTTONS)
+                return
+            if custom_kind == "owner_time":
+                if sender_id != config.get("owner_telegram_id"):
+                    return
+                times = parse_times(text)
+                if not times:
+                    tg.send_message(chat["id"],
+                                    "❌ Time samajh nahi aaya. Aise likho: 6 AM, 11 AM, 7:30 PM")
+                    return
+                kv_set(conn, "owner_slots", json.dumps(times))
+                tg.send_message(
+                    chat["id"],
+                    f"✅ Broadcast time set ho gaya: {times_text(times)}.\n"
+                    "Roz inhi time par quiz sab groups/channels mein auto jayega. 🤖",
+                    buttons=SETUP_BUTTONS)
+                return
         # Manual quiz: owner ne format bheja hai to quiz bank mein jodo.
         pending_manual = load_pending_manual()
         if str(chat["id"]) in pending_manual and text and not text.startswith("/"):
@@ -896,6 +1061,8 @@ def handle_callback(tg, conn, query, config):
     if data == "opt:time" and chat_id:
         rows = [[{"text": label, "callback_data": f"opttime:{key}"}]
                 for key, (label, _times) in TIME_PRESETS.items()]
+        rows.append([{"text": "✏️ Apna Time Khud Likho",
+                      "callback_data": "custom:time"}])
         rows.append([{"text": "⬅️ Wapas Options", "callback_data": "opt:menu"}])
         tg.send_message(chat_id, "🕐 Quiz kab kab aaye?\n\nEk time set chuno, roz usi time par tumhare topic ka quiz private chat mein aa jayega 👇",
                         buttons=rows)
@@ -932,6 +1099,52 @@ def handle_callback(tg, conn, query, config):
                             "Abhi is topic ka quiz taiyaar nahi hai. "
                             "/options se dusra topic chun lo, ya demand note kar li hai. 📚",
                             buttons=OPTIONS_BUTTONS)
+        return
+    if data.startswith("custom:") and chat_id:
+        kind = data.split(":", 1)[1]
+        pending_custom = load_pending_custom()
+        pending_custom[str(chat_id)] = kind
+        save_pending_custom(pending_custom)
+        prompts = {
+            "topic": "🎯 Apna topic khud likhkar bhejo.\nExample: Samvidhan, Jharkhand ka Itihaas, PESA Act",
+            "subject": "📖 Apna subject khud likhkar bhejo.\nExample: Maths, Computer, English Grammar",
+            "exam": "🏆 Apna exam khud likhkar bhejo.\nExample: JTET, SSC GD, Railway NTPC, UPSC",
+            "time": "🕐 Apna time khud likhkar bhejo.\nExample: 7:30 AM, 9 PM\n(Jitne time likhoge, roz utni baar quiz aayega)",
+        }
+        tg.send_message(chat_id, prompts.get(kind, "Likho 👇"))
+        return
+    if data in ("setup:topic", "setup:time", "setup:now") and chat_id:
+        if query.get("from", {}).get("id") != config.get("owner_telegram_id"):
+            tg.send_message(chat_id, "Ye setup sirf bot owner ke liye hai. "
+                                     "Tum /options se apna quiz set karo. 🙏")
+            return
+        if data == "setup:now":
+            quiz = next_quiz(conn, owner_topic(conn))
+            if quiz is None:
+                tg.send_message(chat_id, "Quiz bank mein is topic ka naya quiz nahi hai. "
+                                         "Manual quiz daalo ya topic badlo. 📚",
+                                buttons=SETUP_BUTTONS)
+                return
+            sent, failed = broadcast_quiz(tg, conn, quiz)
+            conn.execute("INSERT OR IGNORE INTO sent_slots VALUES(?,?,?)",
+                         (f"manual-{datetime.now(IST).isoformat()}", quiz["id"],
+                          datetime.now(IST).isoformat()))
+            conn.commit()
+            tg.send_message(chat_id, f"✅ Quiz bhej diya: {sent} jagah gaya, {failed} fail.",
+                            buttons=SETUP_BUTTONS)
+            return
+        pending_custom = load_pending_custom()
+        pending_custom[str(chat_id)] = "owner_topic" if data == "setup:topic" else "owner_time"
+        save_pending_custom(pending_custom)
+        tg.send_message(
+            chat_id,
+            "🏆 Apna exam ya topic khud likhkar bhejo.\n"
+            "Example: JTET / Samvidhan / Jharkhand GK\n"
+            "Jo likhoge, group/channel mein roz auto quiz usi par jayega."
+            if data == "setup:topic" else
+            "🕐 Broadcast ka time khud likhkar bhejo.\n"
+            "Example: 6 AM, 11 AM, 3 PM, 7:30 PM\n"
+            "Roz inhi time par quiz sab jagah auto jayega.")
         return
     if data.startswith("course:") and chat.get("id"):
         course = data.split(":", 1)[1]

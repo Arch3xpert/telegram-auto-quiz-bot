@@ -19,7 +19,7 @@ Want to see it working first? Go to **[@SBExam_Bot](https://t.me/SBExam_Bot)** o
 - **You give the topics, it gives the quizzes.** Add questions on any topic to the quiz bank — Jharkhand GK, Constitution, Maths, Reasoning, anything — and the bot automatically publishes them as native Telegram quiz polls at the scheduled times, in every group and channel where the bot is added.
 - **The answer stays hidden.** Students only see the correct answer after they tap an option. Tap the wrong one, and a popup explains the right answer in detail.
 - **Want to publish something? Just tell the bot.** Send `/broadcast <your message>` to your bot in private chat, and it instantly publishes that message to all your groups, channels and subscribers. Announcements, results, notices — one message, published everywhere.
-- **Every user gets options.** Send `/options` to the bot and choose: auto quiz on a **topic** (Samvidhan, Jharkhand GK, Bharat GK, Itihaas, Bhugol), on a **subject** (Maths, Reasoning, Science, English, Hindi, Computer), or for an **exam** (JTET, SSC GD, Railway, Banking, UPSC, JAC Board). Then **set the time** — once a day, twice a day, or four times a day — and the bot sends that topic's quiz to your private chat at exactly those times, every day. The owner can also **add a quiz manually** right from Telegram, no file editing needed.
+- **Every user gets options.** Send `/options` to the bot and choose: auto quiz on a **topic** (Samvidhan, Jharkhand GK, Bharat GK, Itihaas, Bhugol), on a **subject** (Maths, Reasoning, Science, English, Hindi, Computer), or for an **exam** (JTET, SSC GD, Railway, Banking, UPSC, JAC Board). Then **set the time** — pick a preset (once, twice or four times a day) or **type your own times** like `7:30 AM, 9 PM` — and the bot sends that topic's quiz to your private chat at exactly those times, every day. Don't see your topic, subject or exam in the list? Tap **"✏️ Apna Khud Likho"** and type anything — your own exam, your own topic. Whatever you set, the bot automates it. The owner can also **add a quiz manually** right from Telegram, no file editing needed.
 - **Anyone can clone your bot with `/fork`.** When someone sends `/fork` to your bot, it replies with the fork link and simple setup steps, so they can create their own copy in minutes.
 - **Students can reach you through the bot.** Anyone who messages the bot privately gets course options, can pick a course and share their phone number. Every enquiry is saved for you automatically.
 - **Doubts and important messages are captured** in your main group, and the bot tags you so you never miss one.
@@ -33,7 +33,8 @@ By default it publishes **8 quizzes a day** (6:00, 6:05, 11:00, 11:05 AM, 3:00, 
 
 ## ✨ Features
 
-- ⚙️ **`/options` menu** — topic / subject / exam auto quiz, time setting (1×, 2× or 4× daily), manual quiz adding (owner), instant quiz on demand.
+- ⚙️ **`/options` menu** — topic / subject / exam auto quiz, time setting (presets or type your own times), type your own topic/exam, manual quiz adding (owner), instant quiz on demand.
+- 🛠️ **`/setup` (owner)** — you set everything yourself: which exam/topic the group/channel quiz runs on, and at what times. Type it in your own words; the bot automates the rest.
 - 🍴 **`/fork` command** — anyone can get the clone link and setup steps directly from the bot.
 - 🕐 **Scheduled quiz broadcast** — quizzes go out automatically at your chosen times (IST).
 - 👥 **Multi-group / multi-channel** — every group/channel that adds the bot receives the same quiz.
@@ -205,6 +206,7 @@ Want to change something yourself? Everything is in one file, `sbexam_telegram_b
 | Command | What it does |
 |---|---|
 | `/options` | Open the options menu: topic/subject/exam auto quiz, set time, manual quiz |
+| `/setup` | **Owner only:** set your bot's exam/topic and broadcast times yourself — type anything, the bot automates it |
 | `/addquiz` | Add your own quiz manually (owner only, simple `|` format) |
 | `/fork` | Get the clone link + setup steps to make your own bot |
 | `/help` | Show the help message |
