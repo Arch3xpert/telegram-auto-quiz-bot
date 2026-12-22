@@ -1,0 +1,12 @@
+# Secrets — never commit these
+.env
+config.json
+
+# Runtime state (created automatically when the bot runs)
+bot_state.sqlite3
+important_messages.jsonl
+pending_phone.json
+
+# Python
+__pycache__/
+*.pyc

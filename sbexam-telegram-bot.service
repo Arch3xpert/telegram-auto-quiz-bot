@@ -1,0 +1,15 @@
+[Unit]
+Description=SBEXAM Telegram Quiz Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# TODO: change these two paths to where you cloned the repo on your server
+WorkingDirectory=/home/youruser/telegram-auto-quiz-bot
+ExecStart=/usr/bin/python3 /home/youruser/telegram-auto-quiz-bot/sbexam_telegram_bot.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

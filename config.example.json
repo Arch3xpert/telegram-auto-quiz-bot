@@ -1,0 +1,44 @@
+{
+  "bot_link": "https://t.me/SBExam_Bot?start=join",
+  "repo_link": "https://github.com/Arch3xpert/telegram-auto-quiz-bot",
+  "bot_username": "SBExam_Bot",
+  "contact": "+91 9934718633",
+  "course_fee": "₹1,000",
+  "group_link": "https://t.me/sbexamchat",
+  "owner_chat_id": 0,
+  "owner_telegram_id": 0,
+  "quiz_slots": [
+    [
+      6,
+      0
+    ],
+    [
+      6,
+      5
+    ],
+    [
+      11,
+      0
+    ],
+    [
+      11,
+      5
+    ],
+    [
+      15,
+      0
+    ],
+    [
+      15,
+      5
+    ],
+    [
+      19,
+      30
+    ],
+    [
+      19,
+      35
+    ]
+  ]
+}
